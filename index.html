@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>液态玻璃交互系统</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Segoe UI', sans-serif; }
+        canvas { display: block; }
+        
+        /* 状态指示器 */
+        #hud {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: rgba(255, 255, 255, 0.8);
+            pointer-events: none;
+            z-index: 10;
+        }
+        #hud h1 { margin: 0; font-size: 24px; font-weight: 300; letter-spacing: 2px; }
+        #status { font-size: 14px; margin-top: 5px; color: #00f3ff; }
+        
+        /* 启动遮罩 (用于音频权限) */
+        #overlay {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.8);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            flex-direction: column;
+            color: white;
+            z-index: 20;
+            cursor: pointer;
+            transition: opacity 0.5s;
+        }
+        
+        /* 隐藏视频源 */
+        #video-feed { display: none; }
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "lil-gui": "https://unpkg.com/lil-gui@0.19.1/dist/lil-gui.esm.min.js"
+            }
+        }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+</head>
+<body>
+
+    <div id="hud">
+        <h1>LIQUID GLASS INTERFACE</h1>
+        <div id="status">等待用户交互...</div>
+        <div id="music-status" style="font-size:12px; opacity:0.7">🎵 音量: 0%</div>
+    </div>
+
+    <div id="overlay">
+        <h2>点击屏幕启动体验</h2>
+        <p>需要摄像头权限并播放背景音乐</p>
+    </div>
+
+    <video id="video-feed" playsinline></video>
+    
+    <audio id="bg-music" loop crossorigin="anonymous" src="https://cdn.pixabay.com/download/audio/2022/03/24/audio_33276e7371.mp3?filename=ambient-piano-amp-strings-10786.mp3"></audio>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { GUI } from 'lil-gui';
+
+        // --- 1. 配置参数 (可调参数) ---
+        const PARAMS = {
+            reflectionIntensity: 0.8,    // 反射强度
+            refractionIndex: 0.3,        // 折射/色散强度
+            distortionStrength: 0.4,     // 扭曲强度
+            waveHeight: 0.5,             // 视觉上的波浪高度
+            
+            // 动态流体参数
+            viscosity: 0.98,             // 粘度 (0-1), 越高拖尾越长 (模拟岩浆)
+            brushSize: 0.15,             // 触碰半径
+            rippleEffectStrength: 0.8,   // 涟漪对画面的影响
+            
+            flowSpeed: 0.01              // 液体自动流动的速度
+        };
+
+        // --- 2. 基础场景设置 ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1); // 2D 全屏相机
+        const renderer = new THREE.WebGLRenderer({ antialias: false });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // --- 3. 纹理与视频源 ---
+        const videoElement = document.getElementById('video-feed');
+        const videoTexture = new THREE.VideoTexture(videoElement);
+        videoTexture.minFilter = THREE.LinearFilter;
+        videoTexture.magFilter = THREE.LinearFilter;
+
+        // --- 4. Ping-Pong Buffer (流体模拟核心) ---
+        // 我们需要两个纹理交替读写，来实现液体的扩散和衰减
+        const simRes = 512; // 模拟分辨率，不需要太高
+        let currentTargetIndex = 0;
+        const simTargets = [
+            new THREE.WebGLRenderTarget(simRes, simRes, { type: THREE.FloatType }),
+            new THREE.WebGLRenderTarget(simRes, simRes, { type: THREE.FloatType })
+        ];
+
+        // --- 5. Shader 定义 ---
+
+        // A. 模拟 Shader (计算液体的物理运动：扩散、衰减)
+        const simFragmentShader = `
+            uniform sampler2D tPrev;    // 上一帧的状态
+            uniform vec2 uResolution;
+            uniform vec2 uMouse;        // 手指位置
+            uniform float uIsActive;    // 是否在触摸
+            uniform float uViscosity;   // 粘度
+            uniform float uBrushSize;   // 笔刷大小
+            uniform float uTime;
+
+            varying vec2 vUv;
+
+            void main() {
+                vec2 uv = vUv;
+                
+                // 读取上一帧的流体状态
+                vec4 prevData = texture2D(tPrev, uv);
+                float height = prevData.r;
+
+                // 1. 衰减 (模拟粘度) - 值越接近1，衰减越慢(岩浆)，越小越像水
+                height *= uViscosity; 
+
+                // 2. 交互输入 (鼠标/手指)
+                // 计算当前像素到接触点的距离
+                float d = distance(uv, uMouse);
+                // 创建一个平滑的圆形隆起
+                float brush = smoothstep(uBrushSize, 0.0, d);
+                
+                // 如果正在触摸，增加高度
+                if(uIsActive > 0.5) {
+                    height += brush * 0.1; // 增加量
+                }
+
+                // 3. 限制高度防止爆表
+                height = clamp(height, 0.0, 1.0);
+
+                gl_FragColor = vec4(height, 0.0, 0.0, 1.0);
+            }
+        `;
+
+        const simMaterial = new THREE.ShaderMaterial({
+            uniforms: {
+                tPrev: { value: null },
+                uResolution: { value: new THREE.Vector2(simRes, simRes) },
+                uMouse: { value: new THREE.Vector2(0.5, 0.5) },
+                uIsActive: { value: 0.0 },
+                uViscosity: { value: PARAMS.viscosity },
+                uBrushSize: { value: PARAMS.brushSize },
+                uTime: { value: 0 }
+            },
+            vertexShader: `
+                varying vec2 vUv;
+                void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+            `,
+            fragmentShader: simFragmentShader
+        });
+
+        // B. 显示 Shader (渲染最终画面：折射、扭曲、高光)
+        const displayFragmentShader = `
+            uniform sampler2D tWebcam;    // 摄像头画面
+            uniform sampler2D tFluid;     // 模拟出来的流体纹理
+            uniform float uRefraction;    // 折射率
+            uniform float uDistortion;    // 扭曲强度
+            uniform float uReflection;    // 反射强度
+            uniform float uRippleStrength;// 涟漪强度
+
+            varying vec2 vUv;
+
+            void main() {
+                // 计算流体的法线 (Normal) 以制造立体感
+                // 通过采样周围像素的高度差来计算斜率
+                vec2 texel = vec2(1.0 / 512.0);
+                float h = texture2D(tFluid, vUv).r;
+                float h_right = texture2D(tFluid, vUv + vec2(texel.x, 0)).r;
+                float h_up    = texture2D(tFluid, vUv + vec2(0, texel.y)).r;
+                
+                vec2 normal = vec2(h - h_right, h - h_up) * 10.0; // 法线向量
+
+                // 扭曲 UV 坐标
+                // 基础 UV + (法线 * 强度)
+                vec2 distortedUv = vUv + normal * uDistortion * uRippleStrength;
+
+                // 色差效果 (Chromatic Aberration) - 模拟厚玻璃
+                float r = texture2D(tWebcam, distortedUv + normal * uRefraction * 0.02).r;
+                float g = texture2D(tWebcam, distortedUv).g;
+                float b = texture2D(tWebcam, distortedUv - normal * uRefraction * 0.02).b;
+                
+                vec3 color = vec3(r, g, b);
+
+                // 高光 (Specular) - 模拟表面反光
+                // 简单的光照模型，假设光源在正前方
+                float light = dot(normalize(vec3(normal, 1.0)), vec3(0.5, 0.5, 1.0));
+                float specular = pow(max(light, 0.0), 30.0) * uReflection * h; // 只有有波浪的地方才有强高光
+
+                color += specular;
+
+                // 混合一点原始流体颜色，增加“岩浆”那种厚重感
+                // color = mix(color, vec3(1.0, 0.3, 0.1), h * 0.2); 
+
+                gl_FragColor = vec4(color, 1.0);
+            }
+        `;
+
+        const displayMaterial = new THREE.ShaderMaterial({
+            uniforms: {
+                tWebcam: { value: videoTexture },
+                tFluid: { value: null },
+                uRefraction: { value: PARAMS.refractionIndex },
+                uDistortion: { value: PARAMS.distortionStrength },
+                uReflection: { value: PARAMS.reflectionIntensity },
+                uRippleStrength: { value: PARAMS.rippleEffectStrength }
+            },
+            vertexShader: `
+                varying vec2 vUv;
+                void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+            `,
+            fragmentShader: displayFragmentShader
+        });
+
+        // 全屏平面
+        const geometry = new THREE.PlaneGeometry(2, 2);
+        const quad = new THREE.Mesh(geometry, displayMaterial); // 初始显示材质
+        scene.add(quad);
+        
+        // 辅助场景 (用于计算流体)
+        const simScene = new THREE.Scene();
+        const simQuad = new THREE.Mesh(geometry, simMaterial);
+        simScene.add(simQuad);
+
+        // --- 6. 交互逻辑与音频 ---
+        
+        // 音频设置
+        const audioEl = document.getElementById('bg-music');
+        let audioContext, gainNode;
+        
+        function initAudio() {
+            const AudioContext = window.AudioContext || window.webkitAudioContext;
+            audioContext = new AudioContext();
+            const track = audioContext.createMediaElementSource(audioEl);
+            gainNode = audioContext.createGain();
+            
+            // 初始音量 0
+            gainNode.gain.value = 0;
+            
+            track.connect(gainNode).connect(audioContext.destination);
+            audioEl.play();
+        }
+
+        // GUI 设置
+        const gui = new GUI({ title: '参数控制面板' });
+        const visualFolder = gui.addFolder('视觉效果');
+        visualFolder.add(PARAMS, 'reflectionIntensity', 0, 2).name('反射强度').onChange(v => displayMaterial.uniforms.uReflection.value = v);
+        visualFolder.add(PARAMS, 'refractionIndex', 0, 1).name('折射指数').onChange(v => displayMaterial.uniforms.uRefraction.value = v);
+        visualFolder.add(PARAMS, 'distortionStrength', 0, 1).name('扭曲强度').onChange(v => displayMaterial.uniforms.uDistortion.value = v);
+        
+        const fluidFolder = gui.addFolder('流体/岩浆物理');
+        fluidFolder.add(PARAMS, 'viscosity', 0.9, 0.999).name('粘度(Pa·s)').onChange(v => simMaterial.uniforms.uViscosity.value = v);
+        fluidFolder.add(PARAMS, 'rippleEffectStrength', 0, 2).name('涟漪强度').onChange(v => displayMaterial.uniforms.uRippleStrength.value = v);
+        fluidFolder.add(PARAMS, 'brushSize', 0.05, 0.5).name('触碰半径').onChange(v => simMaterial.uniforms.uBrushSize.value = v);
+
+        // --- 7. MediaPipe 手势识别 ---
+        
+        const statusEl = document.getElementById('status');
+        const musicStatusEl = document.getElementById('music-status');
+        
+        function onHandsResults(results) {
+            let isPinching = false;
+            let handX = 0.5;
+            let handY = 0.5;
+            let handDepth = 0; // 用手掌大小估算深度
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // 1. 计算食指(8)和拇指(4)的距离
+                const thumb = landmarks[4];
+                const index = landmarks[8];
+                const distance = Math.sqrt(Math.pow(thumb.x - index.x, 2) + Math.pow(thumb.y - index.y, 2));
+
+                // 2. 检测捏合 (距离小于阈值)
+                if (distance < 0.08) {
+                    isPinching = true;
+                }
+
+                // 3. 计算交互位置 (反转 X 因为摄像头是镜像的)
+                handX = 1.0 - ((thumb.x + index.x) / 2);
+                handY = 1.0 - ((thumb.y + index.y) / 2); // 纹理坐标 Y 是反的吗？视情况而定，这里假设一致
+
+                // 4. 计算深度/音量
+                // 简单的深度估算：手掌根部(0)到中指根部(9)的屏幕距离越大，手越近
+                const wrist = landmarks[0];
+                const middleFingerBase = landmarks[9];
+                const size = Math.sqrt(Math.pow(wrist.x - middleFingerBase.x, 2) + Math.pow(wrist.y - middleFingerBase.y, 2));
+                
+                // size 通常在 0.1 (远) 到 0.4 (近) 之间
+                // 映射到 0.0 - 1.0 音量
+                let volume = (size - 0.1) * 4.0;
+                volume = Math.max(0, Math.min(1, volume));
+
+                if (gainNode) {
+                    // 平滑音量变化
+                    gainNode.gain.setTargetAtTime(volume, audioContext.currentTime, 0.1);
+                    musicStatusEl.innerText = `🎵 音量: ${Math.round(volume * 100)}% (捏合: ${isPinching ? "是" : "否"})`;
+                }
+            } else {
+                if (gainNode) {
+                    gainNode.gain.setTargetAtTime(0, audioContext.currentTime, 0.5);
+                }
+                musicStatusEl.innerText = "🎵 音量: 0% (未检测到手)";
+            }
+
+            // 更新 Shader 参数
+            simMaterial.uniforms.uMouse.value.set(handX, handY);
+            simMaterial.uniforms.uIsActive.value = isPinching ? 1.0 : 0.0;
+            statusEl.innerText = isPinching ? "状态: 正在搅拌流体" : "状态: 手指张开 / 悬停";
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+        hands.onResults(onHandsResults);
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+
+        // --- 8. 主循环 ---
+
+        document.getElementById('overlay').addEventListener('click', function() {
+            this.style.opacity = 0;
+            setTimeout(() => this.style.display = 'none', 500);
+            initAudio();
+            cameraUtils.start();
+        });
+
+        const clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // 更新视频纹理
+            if (videoElement.readyState === videoElement.HAVE_ENOUGH_DATA) {
+                videoTexture.needsUpdate = true;
+            }
+
+            // --- 核心流体模拟步骤 ---
+            
+            // 1. 设置模拟 Shader 能够读取上一帧的结果
+            simMaterial.uniforms.tPrev.value = simTargets[currentTargetIndex].texture;
+            simMaterial.uniforms.uTime.value = clock.getElapsedTime();
+
+            // 2. 切换渲染目标到另一个 buffer
+            const nextTargetIndex = (currentTargetIndex + 1) % 2;
+            renderer.setRenderTarget(simTargets[nextTargetIndex]);
+            
+            // 3. 渲染模拟层 (计算新的流体状态)
+            simQuad.material = simMaterial;
+            renderer.render(simScene, camera);
+
+            // 4. 切换回屏幕渲染
+            renderer.setRenderTarget(null);
+
+            // 5. 将计算好的流体纹理传给显示 Shader
+            displayMaterial.uniforms.tFluid.value = simTargets[nextTargetIndex].texture;
+            
+            // 6. 渲染最终画面
+            quad.material = displayMaterial;
+            renderer.render(scene, camera);
+
+            // 更新索引
+            currentTargetIndex = nextTargetIndex;
+        }
+
+        window.addEventListener('resize', () => {
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            simMaterial.uniforms.uResolution.value.set(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+
+    </script>
+</body>
+</html>
